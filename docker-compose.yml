@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: stock-research-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: stock_research
+      POSTGRES_USER: stock_user
+      POSTGRES_PASSWORD: localtest123
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - stock_research_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stock_user -d stock_research"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: stock-research-pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@stockresearch.com
+      PGADMIN_DEFAULT_PASSWORD: 3wuPg2TtHde85oFjWR9QCKzG
+    ports:
+      - "127.0.0.1:5050:80"
+    volumes:
+      - stock_research_pgadmin_data:/var/lib/pgadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  stock_research_postgres_data:
+  stock_research_pgadmin_data:
