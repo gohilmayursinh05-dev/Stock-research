@@ -1,0 +1,184 @@
+name: OCI Always Free capacity retry
+
+on:
+  workflow_dispatch:
+    inputs:
+      launch:
+        description: "Attempt to create the VM (unchecked = read-only validation)"
+        type: boolean
+        default: false
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions: {}
+concurrency:
+  group: oci-stock-research-db
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: github.event_name == 'workflow_dispatch' || vars.OCI_RETRY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: write
+    steps:
+      - name: Install pinned Oracle SDK
+        run: python3 -m pip install --disable-pip-version-check 'oci==2.195.0'
+
+      - name: Validate or launch a single VM
+        id: attempt
+        env:
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
+          OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+          LAUNCH: ${{ github.event_name == 'schedule' || inputs.launch == true }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import oci
+
+          NAME = "stock-research-db"
+          SHAPE = "VM.Standard.A1.Flex"
+          REGION = "ap-mumbai-1"
+          OCPUS, MEMORY, DISK = 2, 12, 50
+          LAUNCH = os.environ["LAUNCH"].lower() == "true"
+
+          def stop():
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("stop=true\n")
+
+          def required(name):
+              value = os.environ.get(name, "").strip()
+              if not value:
+                  raise ValueError("Missing secret: " + name)
+              return value
+
+          def all_items(method, **kwargs):
+              return oci.pagination.list_call_get_all_results(method, **kwargs).data
+
+          def main():
+              tenancy = required("OCI_TENANCY_OCID")
+              subnet_id = required("OCI_SUBNET_OCID")
+              ssh_key = required("OCI_SSH_PUBLIC_KEY")
+              if not ssh_key.startswith(("ssh-rsa ", "ssh-ed25519 ", "ecdsa-sha2-")) or "\n" in ssh_key:
+                  raise ValueError("OCI_SSH_PUBLIC_KEY must contain one OpenSSH public key, never the private key.")
+              config = {
+                  "tenancy": tenancy,
+                  "user": required("OCI_USER_OCID"),
+                  "fingerprint": required("OCI_FINGERPRINT"),
+                  "key_content": required("OCI_PRIVATE_KEY"),
+                  "region": REGION,
+              }
+              oci.config.validate_config(config)
+              no_retry = oci.retry.NoneRetryStrategy()
+              compute = oci.core.ComputeClient(config, retry_strategy=no_retry)
+              identity = oci.identity.IdentityClient(config, retry_strategy=no_retry)
+              network = oci.core.VirtualNetworkClient(config, retry_strategy=no_retry)
+              storage = oci.core.BlockstorageClient(config, retry_strategy=no_retry)
+              regions = identity.list_region_subscriptions(tenancy).data
+              if not any(r.region_name == REGION and r.is_home_region for r in regions):
+                  raise ValueError("Mumbai is not the tenancy home region; refusing launch.")
+              ads = identity.list_availability_domains(tenancy).data
+              if len(ads) != 1:
+                  raise ValueError("Expected exactly one Mumbai availability domain; review configuration.")
+              ad = ads[0].name
+              subnet = network.get_subnet(subnet_id).data
+              if subnet.compartment_id != tenancy or subnet.prohibit_public_ip_on_vnic:
+                  raise ValueError("Select the existing public subnet in the root compartment.")
+              if subnet.availability_domain and subnet.availability_domain != ad:
+                  raise ValueError("Subnet is not in the target availability domain.")
+
+              # Inspect all accessible active compartments in the home region,
+              # not just the intended instance name. Stop rather than exceed the free allowance.
+              compartments = [tenancy]
+              compartments += [
+                  c.id for c in all_items(identity.list_compartments,
+                      compartment_id=tenancy, compartment_id_in_subtree=True,
+                      access_level="ANY", lifecycle_state="ACTIVE")
+              ]
+              used_storage = 0
+              for compartment in compartments:
+                  for instance in all_items(compute.list_instances, compartment_id=compartment):
+                      if instance.lifecycle_state == "TERMINATED":
+                          continue
+                      if instance.display_name == NAME:
+                          print("An instance with the requested name already exists. No new launch.")
+                          if LAUNCH:
+                              stop()
+                          return
+                      if instance.shape == SHAPE:
+                          raise ValueError("Another A1 instance exists. Review free compute allocation first.")
+                  volumes = all_items(storage.list_volumes, compartment_id=compartment)
+                  volumes += all_items(storage.list_boot_volumes,
+                      compartment_id=compartment, availability_domain=ad)
+                  used_storage += sum(v.size_in_gbs or 0 for v in volumes
+                                      if v.lifecycle_state != "TERMINATED")
+              if used_storage + DISK > 200:
+                  raise ValueError("Existing storage plus the new boot volume exceeds 200 GB.")
+
+              images = all_items(compute.list_images, compartment_id=tenancy,
+                  shape=SHAPE, operating_system="Canonical Ubuntu")
+              images = [i for i in images if i.compartment_id is None
+                        and i.lifecycle_state == "AVAILABLE"
+                        and i.display_name.startswith("Canonical-Ubuntu-24.04-Minimal-aarch64-")]
+              if not images:
+                  raise ValueError("No matching official Ubuntu ARM image; review image availability.")
+              image = max(images, key=lambda i: i.time_created)
+              print("Validated Mumbai, public subnet, Ubuntu 24.04 ARM image, 2 OCPU, 12 GB RAM, 50 GB balanced boot.")
+              if not LAUNCH:
+                  print("Read-only validation finished. No resources created.")
+                  return
+
+              models = oci.core.models
+              details = models.LaunchInstanceDetails(
+                  availability_domain=ad,
+                  compartment_id=tenancy,
+                  display_name=NAME,
+                  shape=SHAPE,
+                  shape_config=models.LaunchInstanceShapeConfigDetails(ocpus=OCPUS, memory_in_gbs=MEMORY),
+                  source_details=models.InstanceSourceViaImageDetails(
+                      source_type="image", image_id=image.id,
+                      boot_volume_size_in_gbs=DISK, boot_volume_vpus_per_gb=10),
+                  create_vnic_details=models.CreateVnicDetails(
+                      subnet_id=subnet_id, assign_public_ip=True),
+                  metadata={"ssh_authorized_keys": ssh_key},
+                  is_pv_encryption_in_transit_enabled=True,
+              )
+              try:
+                  compute.launch_instance(details, retry_strategy=no_retry)
+              except oci.exceptions.ServiceError as e:
+                  message = str(e.message).lower()
+                  if e.code == "OutOfHostCapacity" or ("out of" in message and "capacity" in message):
+                      print("Host capacity unavailable. Try again on the next scheduled run.")
+                      return
+                  raise
+              print("Oracle accepted the instance launch. Check provisioning in the OCI console.")
+              stop()
+
+          try:
+              main()
+          except ValueError as e:
+              print(str(e))
+              sys.exit(1)
+          except oci.exceptions.ServiceError as e:
+              print(f"OCI request failed (HTTP {e.status}, code {e.code}). Review configuration before retrying.")
+              sys.exit(1)
+          except Exception as e:
+              print(f"Unexpected error: {type(e).__name__}. Check credentials and OCI configuration.")
+              sys.exit(1)
+          PY
+
+      - name: Disable retries after accepted launch or unexpected failure
+        if: always() && (github.event_name == 'schedule' || inputs.launch == true) && (steps.attempt.outputs.stop == 'true' || steps.attempt.outcome != 'success')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl --fail --silent --show-error --request PUT \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/oci-capacity-retry.yml/disable"
