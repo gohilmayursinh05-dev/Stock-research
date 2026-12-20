@@ -166,8 +166,10 @@ jobs:
               print(str(e))
               sys.exit(1)
           except oci.exceptions.ServiceError as e:
-              print(f"OCI request failed (HTTP {e.status}, code {e.code}). Review configuration before retrying.")
-              sys.exit(1)
+            print(f"HTTP Status: {e.status}")
+            print(f"Error Code: {e.code}")
+            print(f"Operation: {getattr(e, 'operation_name', 'Unknown')}")
+            sys.exit(1)
           except Exception as e:
               print(f"Unexpected error: {type(e).__name__}. Check credentials and OCI configuration.")
               sys.exit(1)
